@@ -1,170 +1,149 @@
-import sqlite3
+import re
+from datetime import datetime
+
+from bson import ObjectId
+from pymongo import MongoClient
+from pymongo.errors import PyMongoError
+
+# Arayüz pymongo'yu tanımak zorunda kalmasın diye hata sınıfını bu isimle dışarı veriyoruz
+VeritabaniHatasi = PyMongoError
 
 
 class VeritabaniYoneticisi:
-    def __init__(self, db_ismi="oyun_veritabani.db"):
-        self.baglanti = sqlite3.connect(db_ismi)
-        self.imlec = self.baglanti.cursor()
-        self.tablo_olustur()
+    """MongoDB bağlantısını ve tüm veri işlemlerini yönetir.
+    Her oyun, 'oyunlar' koleksiyonunda bir belgedir (document)."""
 
-    def tablo_olustur(self):
-        sorgu = """
-        CREATE TABLE IF NOT EXISTS Oyunlar (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ad TEXT NOT NULL,
-            tur TEXT,
-            cikis_yili INTEGER,
-            kapak_url TEXT,
-            platform TEXT CHECK (platform IN ('PC', 'PlayStation', 'Xbox', 'Switch', 'Mobil')),
-            sure REAL DEFAULT 0 CHECK (sure >= 0),
-            puan INTEGER CHECK (puan IS NULL OR puan BETWEEN 1 AND 10),
-            durum TEXT CHECK (durum IN ('Oynanacak', 'Oynanıyor', 'Tamamlandı')),
-            eklenme_tarihi TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-        self.imlec.execute(sorgu)
-        self.baglanti.commit()
+    def __init__(self, adres="mongodb://localhost:27017", db_ismi="oyun_koleksiyonu"):
+        # Sunucu kapalıysa varsayılan 30 sn yerine 3 sn bekleyip hata versin
+        self.istemci = MongoClient(adres, serverSelectionTimeoutMS=3000)
+        self.istemci.admin.command("ping")   # MongoClient hemen bağlanmaz; burada deniyoruz
+        # Veritabanı ve koleksiyon ilk kayıt eklenince kendiliğinden oluşur
+        self.oyunlar = self.istemci[db_ismi]["oyunlar"]
+
+    @staticmethod
+    def belgeye_cevir(oyun):
+        """Oyun nesnesi -> MongoDB'ye yazılacak sözlük"""
+        return {
+            "ad": oyun.ad,
+            "tur": oyun.tur,
+            "cikis_yili": oyun.cikis_yili,
+            "kapak_url": oyun.kapak_url,
+            "platform": oyun.platform,
+            "sure": oyun.sure,
+            "puan": oyun.puan,
+            "durum": oyun.durum,
+        }
+
+    # ---------------- Ekle / Getir / Güncelle / Sil ----------------
 
     def oyun_ekle(self, oyun):
-        sorgu = """
-        INSERT INTO Oyunlar (ad, tur, cikis_yili, kapak_url, platform, sure, puan, durum)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """
-        degerler = (oyun.ad, oyun.tur, oyun.cikis_yili, oyun.kapak_url,
-                    oyun.platform, oyun.sure, oyun.puan, oyun.durum)
-
-        self.imlec.execute(sorgu, degerler)
-        self.baglanti.commit()
-
-    def oyunlari_getir(self):
-        # Sütunları açıkça yazıyoruz; tabloya yeni sütun eklense de arayüz kaymaz
-        sorgu = """
-        SELECT id, ad, platform, tur, cikis_yili, sure, puan, durum
-        FROM Oyunlar
-        ORDER BY id
-        """
-        self.imlec.execute(sorgu)
-        return self.imlec.fetchall()
+        belge = self.belgeye_cevir(oyun)
+        belge["eklenme_tarihi"] = datetime.now()
+        self.oyunlar.insert_one(belge)   # _id alanını MongoDB sürücüsü üretir
 
     def oyunlari_ara(self, aranan="", platform=None, durum=None):
         """Ada göre arar; platform/durum verilirse ona göre de filtreler."""
-        sorgu = """
-        SELECT id, ad, platform, tur, cikis_yili, sure, puan, durum
-        FROM Oyunlar
-        WHERE ad LIKE ?
-        """
-        degerler = [f"%{aranan}%"]
-
-        # Filtre seçildiyse sorguya koşul ekliyoruz
+        filtre = {}   # boş filtre = bütün oyunlar
+        if aranan:
+            # $regex: adın içinde geçsin, "i": büyük/küçük harf fark etmesin
+            # re.escape: kullanıcı "(" veya "+" yazarsa arama bozulmasın
+            filtre["ad"] = {"$regex": re.escape(aranan), "$options": "i"}
         if platform:
-            sorgu += " AND platform = ?"
-            degerler.append(platform)
+            filtre["platform"] = platform
         if durum:
-            sorgu += " AND durum = ?"
-            degerler.append(durum)
+            filtre["durum"] = durum
 
-        sorgu += " ORDER BY id"
-        self.imlec.execute(sorgu, degerler)
-        return self.imlec.fetchall()
+        # _id ekleme zamanını içerir; ona göre sıralamak ekleme sırasını verir
+        return [(str(b["_id"]), b["ad"], b["platform"], b["tur"], b["cikis_yili"],
+                 b["sure"], b["puan"], b["durum"])
+                for b in self.oyunlar.find(filtre).sort("_id", 1)]
 
     def oyun_getir(self, oyun_id):
-        # Sütun sırası Oyun sınıfının __init__ sırasıyla aynı
-        sorgu = """
-        SELECT ad, platform, tur, cikis_yili, sure, puan, durum, kapak_url
-        FROM Oyunlar
-        WHERE id = ?
-        """
-        self.imlec.execute(sorgu, (oyun_id,))
-        return self.imlec.fetchone()
+        # Sıra, Oyun sınıfının __init__ sırasıyla aynı
+        b = self.oyunlar.find_one({"_id": ObjectId(oyun_id)})
+        if b is None:
+            return None
+        return (b["ad"], b["platform"], b["tur"], b["cikis_yili"],
+                b["sure"], b["puan"], b["durum"], b["kapak_url"])
 
     def oyun_guncelle(self, oyun_id, oyun):
-        sorgu = """
-        UPDATE Oyunlar
-        SET ad = ?, tur = ?, cikis_yili = ?, kapak_url = ?, platform = ?, sure = ?, puan = ?, durum = ?
-        WHERE id = ?
-        """
-        degerler = (oyun.ad, oyun.tur, oyun.cikis_yili, oyun.kapak_url,
-                    oyun.platform, oyun.sure, oyun.puan, oyun.durum, oyun_id)
-
-        self.imlec.execute(sorgu, degerler)
-        self.baglanti.commit()
+        # $set sadece bu alanları değiştirir; eklenme_tarihi olduğu gibi kalır
+        self.oyunlar.update_one({"_id": ObjectId(oyun_id)},
+                                {"$set": self.belgeye_cevir(oyun)})
 
     def oyun_sil(self, oyun_id):
-        self.imlec.execute("DELETE FROM Oyunlar WHERE id = ?", (oyun_id,))
-        self.baglanti.commit()
+        self.oyunlar.delete_one({"_id": ObjectId(oyun_id)})
+
+    # ---------------- Özet ve istatistikler ----------------
 
     def ozet_getir(self):
         """(toplam oyun, toplam süre, tamamlanan oyun sayısı) döndürür."""
-        sorgu = """
-        SELECT COUNT(*),
-               COALESCE(SUM(sure), 0),
-               COALESCE(SUM(CASE WHEN durum = 'Tamamlandı' THEN 1 ELSE 0 END), 0)
-        FROM Oyunlar
-        """
-        self.imlec.execute(sorgu)
-        return self.imlec.fetchone()
+        toplam = self.oyunlar.count_documents({})
+        tamamlanan = self.oyunlar.count_documents({"durum": "Tamamlandı"})
+        # _id: None -> gruplara ayırma, hepsini tek grupta topla
+        sonuc = list(self.oyunlar.aggregate([
+            {"$group": {"_id": None, "sure": {"$sum": "$sure"}}}
+        ]))
+        sure = sonuc[0]["sure"] if sonuc else 0
+        return toplam, sure, tamamlanan
 
     def son_eklenenleri_getir(self, adet=5):
-        # En yeni id en son eklenendir, büyükten küçüğe sıralayıp ilk 'adet' kadarını alıyoruz
-        sorgu = """
-        SELECT ad, platform, durum
-        FROM Oyunlar
-        ORDER BY id DESC
-        LIMIT ?
-        """
-        self.imlec.execute(sorgu, (adet,))
-        return self.imlec.fetchall()
+        belgeler = self.oyunlar.find().sort("_id", -1).limit(adet)   # -1: yeniden eskiye
+        return [(b["ad"], b["platform"], b["durum"]) for b in belgeler]
 
     def ortalama_puan_getir(self):
-        # AVG, NULL puanları (puanlanmamış oyunları) zaten hesaba katmaz
-        self.imlec.execute("SELECT AVG(puan) FROM Oyunlar")
-        return self.imlec.fetchone()[0]   # hiç puan yoksa None döner
+        # $avg, puanı None olan (puanlanmamış) oyunları hesaba katmaz
+        sonuc = list(self.oyunlar.aggregate([
+            {"$group": {"_id": None, "ortalama": {"$avg": "$puan"}}}
+        ]))
+        return sonuc[0]["ortalama"] if sonuc else None   # hiç puan yoksa None
 
-    def en_cok_oynanan_getir(self):
-        """(ad, sure) döndürür; süresi girilmiş oyun yoksa None."""
-        sorgu = """
-        SELECT ad, sure
-        FROM Oyunlar
-        WHERE sure > 0
-        ORDER BY sure DESC
-        LIMIT 1
-        """
-        self.imlec.execute(sorgu)
-        return self.imlec.fetchone()
+    def en_cok_oynananlari_getir(self, adet=3):
+        """[(ad, sure, puan, kapak_url), ...] süresi girilmiş oyunlar, çok oynanandan aza"""
+        belgeler = self.oyunlar.find({"sure": {"$gt": 0}}).sort([("sure", -1), ("_id", 1)]).limit(adet)
+        return [(b["ad"], b["sure"], b["puan"], b["kapak_url"]) for b in belgeler]
 
-    def platform_sayilari_getir(self):
-        """[(platform, oyun sayısı), ...] döndürür; grafik bunu kullanacak."""
-        sorgu = """
-        SELECT platform, COUNT(*)
-        FROM Oyunlar
-        GROUP BY platform
-        ORDER BY COUNT(*) DESC
-        """
-        self.imlec.execute(sorgu)
-        return self.imlec.fetchall()
+    def durum_sayilari_getir(self):
+        """{"Tamamlandı": 8, "Oynanıyor": 5, ...} döndürür; halka grafik bunu kullanır."""
+        sonuc = self.oyunlar.aggregate([
+            {"$group": {"_id": "$durum", "sayi": {"$sum": 1}}}
+        ])
+        return {b["_id"]: b["sayi"] for b in sonuc}
+
+    def grup_istatistikleri_getir(self, alan):
+        """Oyunları 'platform' ya da 'tur' alanına göre gruplar.
+        [{"_id": "PC", "oyun_sayisi": 7, "sure": 853.5, "ortalama_puan": 8.2}, ...] döndürür."""
+        adimlar = []
+        if alan == "tur":
+            # Tür "Macera, RPG" gibi tek metin: virgülden bölüp her tür için ayrı belge
+            # üretiyoruz. Yani iki türlü bir oyun iki türde de sayılır.
+            adimlar = [
+                {"$addFields": {"tur": {"$split": ["$tur", ","]}}},   # "Macera, RPG" -> ["Macera", " RPG"]
+                {"$unwind": "$tur"},                                  # listedeki her tür ayrı belge olur
+                {"$addFields": {"tur": {"$trim": {"input": "$tur"}}}},   # baştaki/sondaki boşluklar
+                {"$match": {"tur": {"$ne": ""}}},                     # türü girilmemiş oyunlar
+            ]
+        adimlar.append({"$group": {
+            "_id": f"${alan}",
+            "oyun_sayisi": {"$sum": 1},
+            "sure": {"$sum": "$sure"},
+            "ortalama_puan": {"$avg": "$puan"},   # hiç puan yoksa None
+        }})
+        return list(self.oyunlar.aggregate(adimlar))
+
+    # ---------------- Öneri için ----------------
 
     def puanli_oyunlari_getir(self):
-        """Öneri için: puan verilmiş oyunların [(tur, platform, puan), ...] listesi.
+        """Puan verilmiş oyunların [(ad, tur, platform, puan), ...] listesi.
         Henüz oynanmamış ('Oynanacak') oyunlara verilen puanlar sayılmaz;
         yoksa bir oyun kendi puanıyla kendini önerir."""
-        sorgu = """
-        SELECT tur, platform, puan
-        FROM Oyunlar
-        WHERE puan IS NOT NULL AND durum != 'Oynanacak'
-        """
-        self.imlec.execute(sorgu)
-        return self.imlec.fetchall()
+        belgeler = self.oyunlar.find({"puan": {"$ne": None}, "durum": {"$ne": "Oynanacak"}})
+        return [(b["ad"], b["tur"], b["platform"], b["puan"]) for b in belgeler]
 
     def oynanacaklari_getir(self):
         """Öneri adayları: durumu 'Oynanacak' olan oyunlar [(ad, tur, platform), ...]"""
-        sorgu = """
-        SELECT ad, tur, platform
-        FROM Oyunlar
-        WHERE durum = 'Oynanacak'
-        ORDER BY id
-        """
-        self.imlec.execute(sorgu)
-        return self.imlec.fetchall()
+        belgeler = self.oyunlar.find({"durum": "Oynanacak"}).sort("_id", 1)
+        return [(b["ad"], b["tur"], b["platform"]) for b in belgeler]
 
     def kapat(self):
-        self.baglanti.close()
+        self.istemci.close()

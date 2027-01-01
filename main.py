@@ -3,17 +3,18 @@ import sys
 from datetime import datetime
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QDialog, QTableWidgetItem,
                              QAbstractItemView, QMessageBox, QVBoxLayout,
-                             QButtonGroup, QHeaderView, QDialogButtonBox, QGroupBox)
-from PyQt5.QtCore import Qt, QLocale, QEvent
-from PyQt5.QtGui import QColor, QPixmap
+                             QButtonGroup, QHeaderView, QDialogButtonBox, QGroupBox,
+                             QFrame, QLabel, QSizePolicy)
+from PyQt5.QtCore import Qt, QLocale, QEvent, QDir
+from PyQt5.QtGui import QColor, QPixmap, QPainter, QPainterPath
 from PyQt5 import uic
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from matplotlib.ticker import MaxNLocator
-from altyapi.database import VeritabaniYoneticisi
+from altyapi.database import VeritabaniYoneticisi, VeritabaniHatasi
 from altyapi.models import Oyun   # models.py ana klasördeyse: from models import Oyun
 from altyapi.oneri import OneriYoneticisi
 from altyapi.api_servisi import OyunApiServisi, OyunApiHatasi
+from altyapi.kapak_deposu import KapakDeposu
 
 # API anahtarı ayrı dosyada; dosya yoksa uygulama yine açılır, sadece API çalışmaz
 try:
@@ -25,19 +26,36 @@ except ImportError:
 KLASOR = os.path.dirname(os.path.abspath(__file__))
 
 # Tema renkleri (stil.qss ile aynı); grafik ve tablodaki renkli yazılar için
-RENK_ARKA_PLAN = "#ffffff"
-RENK_VURGU = "#2f80ed"
-RENK_YAZI = "#1f2933"
-RENK_SOLUK = "#6b7785"
-RENK_CERCEVE = "#dde3ea"
+RENK_ARKA_PLAN = "#272a30"
+RENK_VURGU = "#c6f24e"
+RENK_YAZI = "#eeeff0"
+RENK_SOLUK = "#b1b3b8"
+RENK_CERCEVE = "#40444d"
 
-# Durumlar sadece renkle değil; simge + koyu yazı rengi + açık arka planla ayrışsın
+# Grafikte her platformun kendi rengi var
+PLATFORM_RENKLERI = {
+    "PC": "#ffb52e",
+    "PlayStation": "#5cc8ff",
+    "Xbox": "#5ad6a0",
+    "Switch": "#ff7a6b",
+    "Mobil": "#c9a2ff",
+}
+
+# Durumlar sadece renkle değil; simge + yazı rengi + arka planla ayrışsın
 #            durum:       (simge, yazı rengi, hücre arka planı)
 DURUM_STILLERI = {
-    "Oynanacak":  ("○", "#5f6b7a", "#eef1f5"),   # gri, içi boş daire: henüz başlanmadı
-    "Oynanıyor":  ("▶", "#1c6ad6", "#e3edfb"),   # mavi, oynat işareti: devam ediyor
-    "Tamamlandı": ("✔", "#22863a", "#e4f4e8"),   # yeşil, tik: bitti
+    "Oynanacak":  ("○", "#ffb86b", "#3f3731"),   # turuncu, içi boş daire: henüz başlanmadı
+    "Oynanıyor":  ("▶", "#7fd4ff", "#2c3b46"),   # mavi, oynat işareti: devam ediyor
+    "Tamamlandı": ("✔", "#c3aeff", "#383548"),   # lila, tik: bitti (yeşil, limon vurguyla karışıyordu)
 }
+
+
+# İstatistikler: Karşılaştırma grafiğindeki seçim kutuları
+#                 görünen yazı: veritabanındaki alan
+GRAFIK_GRUPLARI = {"Platforma göre": "platform", "Türe göre": "tur"}
+GRAFIK_OLCULERI = {"Oyun sayısı": "oyun_sayisi", "Toplam süre (saat)": "sure",
+                   "Ortalama puan": "ortalama_puan"}
+GRAFIK_EN_FAZLA = 8   # çok tür varsa grafik sıkışmasın, en yüksek 8 tanesi görünsün
 
 
 # Durum kutusunun altında gösterilen açıklamalar
@@ -102,10 +120,15 @@ class OyunDialog(QDialog):
         btnKaydet.setObjectName("btnKaydet")
         btnIptal.setText("İptal")
         btnIptal.setObjectName("btnIptal")
+        # İsim sonradan verildiği için stil dosyasını bu butonlara yeniden uygulat
+        for buton in (btnKaydet, btnIptal):
+            buton.style().unpolish(buton)
+            buton.style().polish(buton)
 
         # RAWG ücretsiz kullanım şartı: verinin kaynağına bağlantı verilmeli
         if hasattr(self, "lblRawg"):
-            self.lblRawg.setText('Oyun bilgileri: <a href="https://rawg.io">RAWG.io</a>')
+            self.lblRawg.setText('Oyun bilgileri: <a href="https://rawg.io" '
+                                 f'style="color: {RENK_VURGU}">RAWG.io</a>')
             self.lblRawg.setOpenExternalLinks(True)
 
         # Seçilen durumun ne anlama geldiği kutunun altında yazsın
@@ -224,23 +247,90 @@ class OyunDialog(QDialog):
         super().accept()
 
 
+class OyunKarti(QFrame):
+    """İstatistikler'deki 'En Çok Oynadıkların' kartı: üstte kapak, altta ad ve bilgi."""
+
+    KAPAK_YUKSEKLIGI = 110
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.kapak = QPixmap()   # boş resim = kapak yok
+        self.ad = ""
+
+        self.lblKapakResmi = QLabel()
+        self.lblKapakResmi.setFixedHeight(self.KAPAK_YUKSEKLIGI)
+        self.lblAd = QLabel()
+        self.lblAd.setObjectName("lblKartAd")
+        self.lblBilgi = QLabel()
+        self.lblBilgi.setObjectName("lblKartBilgi")
+
+        yerlesim = QVBoxLayout(self)
+        yerlesim.setContentsMargins(0, 0, 0, 0)
+        yerlesim.setSpacing(4)
+        for etiket in (self.lblKapakResmi, self.lblAd, self.lblBilgi):
+            # Genişliği yazı ya da resim değil, kartın kendisi belirlesin
+            etiket.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            yerlesim.addWidget(etiket)
+
+    def goster(self, sira, ad, sure, puan, kapak_verisi):
+        self.ad = f"{sira}. {ad}"
+        self.setToolTip(ad)   # ad sığmayıp kısalırsa tamamı üstüne gelince görünsün
+        self.lblBilgi.setText(sure_yazisi(sure) + (f"  ·  {puan}/10" if puan else "  ·  puanlanmadı"))
+
+        self.kapak = QPixmap()
+        if kapak_verisi:
+            self.kapak.loadFromData(kapak_verisi)
+        self.genislige_uydur()
+
+    def resizeEvent(self, olay):
+        super().resizeEvent(olay)
+        self.genislige_uydur()   # pencere büyüyüp küçüldükçe kapak da uysun
+
+    def genislige_uydur(self):
+        genislik, yukseklik = self.width(), self.KAPAK_YUKSEKLIGI
+        # Uzun adın sonu "..." olsun
+        self.lblAd.setText(self.lblAd.fontMetrics().elidedText(self.ad, Qt.ElideRight, genislik))
+
+        # Köşeleri yuvarlak bir alana kapağı (yoksa düz renk + oyun adını) çiziyoruz
+        resim = QPixmap(genislik, yukseklik)
+        resim.fill(Qt.transparent)
+        boyaci = QPainter(resim)
+        boyaci.setRenderHint(QPainter.Antialiasing)
+        alan = QPainterPath()
+        alan.addRoundedRect(0, 0, genislik, yukseklik, 8, 8)
+        boyaci.setClipPath(alan)
+        if self.kapak.isNull():
+            boyaci.fillRect(resim.rect(), QColor(RENK_CERCEVE))
+            boyaci.setPen(QColor(RENK_YAZI))
+            boyaci.drawText(resim.rect().adjusted(10, 10, -10, -10),
+                            Qt.AlignCenter | Qt.TextWordWrap, self.toolTip())
+        else:
+            # Alanı tamamen kaplat, taşan kısmı ortadan kırp
+            buyuk = self.kapak.scaled(genislik, yukseklik, Qt.KeepAspectRatioByExpanding,
+                                      Qt.SmoothTransformation)
+            boyaci.drawPixmap((genislik - buyuk.width()) // 2, (yukseklik - buyuk.height()) // 2, buyuk)
+        boyaci.end()
+        self.lblKapakResmi.setPixmap(resim)
+
+
 class AnaPencere(QMainWindow):
     def __init__(self):
         super().__init__()
 
         uic.loadUi(os.path.join(KLASOR, "ana_ekran.ui"), self)
 
-        self.db = VeritabaniYoneticisi(os.path.join(KLASOR, "oyun_veritabani.db"))
+        self.db = VeritabaniYoneticisi()   # MongoDB, localhost:27017
         self.setWindowTitle("Oyun Koleksiyonu ve Oynama Takibi")
         self.oneri = OneriYoneticisi(self.db)
         self.resize(1100, 700)
-        self.setMinimumSize(900, 600)
+        self.setMinimumSize(900, 700)
 
         self.menuyu_ayarla()
         self.paneli_ayarla()
         self.tabloyu_ayarla()
         self.filtreleri_ayarla()
-        self.grafigi_hazirla()
+        self.grafikleri_hazirla()
+        self.en_cok_kartlarini_hazirla()
 
         self.tabloyu_doldur()
         self.ozetleri_yenile()
@@ -300,6 +390,9 @@ class AnaPencere(QMainWindow):
         baslik = self.tableWidget.horizontalHeader()
         baslik.setSectionResizeMode(QHeaderView.ResizeToContents)
         baslik.setSectionResizeMode(1, QHeaderView.Stretch)
+        # Durum etiketi kalın yazıldığı için sabit ve biraz daha geniş
+        baslik.setSectionResizeMode(7, QHeaderView.Fixed)
+        self.tableWidget.setColumnWidth(7, 140)
 
     def filtreleri_ayarla(self):
         self.txtArama.setPlaceholderText("Oyun adı ara...")
@@ -327,7 +420,7 @@ class AnaPencere(QMainWindow):
         for satir_indeksi, (oyun_id, ad, platform, tur, yil, sure, puan, durum) in enumerate(oyunlar):
             # Boş değerler "-" görünsün, süre "400.0" yerine "400 saat" yazsın
             metinler = [
-                str(oyun_id),
+                oyun_id,
                 ad,
                 platform,
                 tur or "-",
@@ -391,7 +484,10 @@ class AnaPencere(QMainWindow):
         if not son_oyunlar:
             self.listSonEklenen.addItem("Henüz oyun eklenmedi.")
         for ad, platform, durum in son_oyunlar:
-            self.listSonEklenen.addItem(f"{ad} ({platform}) - {durum}")
+            simge, renk, _ = DURUM_STILLERI[durum]
+            self.listSonEklenen.addItem(f"{simge}  {ad} ({platform}) - {durum}")
+            # Yazı, tablodaki durum etiketiyle aynı renkte olsun
+            self.listSonEklenen.item(self.listSonEklenen.count() - 1).setForeground(QColor(renk))
         self.son_eklenenler_yuksekligini_ayarla()
 
         # Puanlar / durumlar değişmiş olabilir, öneri listesini baştan kur
@@ -423,62 +519,141 @@ class AnaPencere(QMainWindow):
 
     # ---------------- İstatistikler sayfası ----------------
 
-    def grafigi_hazirla(self):
-        """Matplotlib grafiğini Designer'daki boş grafikAlani widget'ına yerleştirir."""
-        self.figur = Figure(tight_layout=True, facecolor=RENK_ARKA_PLAN)   # çizim kağıdı
-        self.canvas = FigureCanvasQTAgg(self.figur)  # kağıdı Qt widget'ına çeviren tuval
-        yerlesim = QVBoxLayout(self.grafikAlani)     # layout'u burada veriyoruz
-        yerlesim.addWidget(self.canvas)
+    def grafikleri_hazirla(self):
+        """İki Matplotlib grafiğini Designer'daki boş alanlara yerleştirir."""
+        self.durum_figuru, self.durum_tuvali = self.tuval_olustur(self.durumGrafikAlani)
+        self.figur, self.canvas = self.tuval_olustur(self.grafikAlani)
+
+        # Seçim değişince sadece karşılaştırma grafiği yeniden çizilsin
+        self.cmbGrafikGrup.addItems(GRAFIK_GRUPLARI)     # sözlüğün anahtarları eklenir
+        self.cmbGrafikOlcu.addItems(GRAFIK_OLCULERI)
+        self.cmbGrafikGrup.currentIndexChanged.connect(self.karsilastirma_grafigini_ciz)
+        self.cmbGrafikOlcu.currentIndexChanged.connect(self.karsilastirma_grafigini_ciz)
+
+    @staticmethod
+    def tuval_olustur(alan):
+        figur = Figure(tight_layout=True, facecolor=RENK_ARKA_PLAN, dpi=100)   # çizim kağıdı
+        tuval = FigureCanvasQTAgg(figur)   # kağıdı Qt widget'ına çeviren tuval
+        yerlesim = QVBoxLayout(alan)       # layout'u burada veriyoruz
+        yerlesim.setContentsMargins(0, 0, 0, 0)
+        yerlesim.addWidget(tuval)
+        return figur, tuval
 
     def istatistikleri_doldur(self):
         # Toplam süre: Ana Panel'deki sorguyu tekrar kullanıyoruz
         _, toplam_sure, _ = self.db.ozet_getir()
-        self.lblIstToplamSure.setText(sure_yazisi(toplam_sure))
 
         ortalama = self.db.ortalama_puan_getir()
-        self.lblOrtalamaPuan.setText(f"{ortalama:.1f} / 10".replace(".", ",")
-                                     if ortalama is not None else "-")
+        ortalama_yazisi = f"{sayi_yazisi(ortalama)}/10" if ortalama is not None else "-"
+        self.lblIstOzet.setText(f"Toplam {sure_yazisi(toplam_sure)}  ·  Ortalama puan {ortalama_yazisi}")
 
-        en_cok = self.db.en_cok_oynanan_getir()
-        if en_cok:
-            ad, sure = en_cok
-            self.lblEnCokOynanan.setText(f"{ad}\n({sure_yazisi(sure)})")
+        self.durum_grafigini_ciz()
+        self.karsilastirma_grafigini_ciz()
+
+    def en_cok_kartlarini_hazirla(self):
+        self.kapak_deposu = KapakDeposu(OyunApiServisi(RAWG_API_ANAHTARI, zaman_asimi=4),
+                                        os.path.join(KLASOR, "kapaklar"))
+        self.en_cok_kartlari = [OyunKarti(), OyunKarti(), OyunKarti()]
+        for kart in self.en_cok_kartlari:
+            self.yatayEnCok.addWidget(kart)
+        self.lblEnCokBos = QLabel("Süresi girilmiş oyun yok.")
+        self.yatayEnCok.addWidget(self.lblEnCokBos)
+
+        # Kapaklar internetten inebildiği için program açılırken değil,
+        # İstatistikler sayfası açılınca doldurulur
+        self.stackedWidget.currentChanged.connect(self.sayfa_degisti)
+
+    def sayfa_degisti(self, indeks):
+        if indeks == 2:   # İstatistikler
+            self.en_cok_oynananlari_doldur()
+
+    def en_cok_oynananlari_doldur(self):
+        oyunlar = self.db.en_cok_oynananlari_getir(len(self.en_cok_kartlari))
+        self.lblEnCokBos.setVisible(not oyunlar)
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)   # ilk açılışta kapaklar iniyor olabilir
+        try:
+            for sira, kart in enumerate(self.en_cok_kartlari):
+                kart.setVisible(sira < len(oyunlar))   # 3'ten az oyun varsa fazla kart gizlenir
+                if sira < len(oyunlar):
+                    ad, sure, puan, kapak_url = oyunlar[sira]
+                    kart.goster(sira + 1, ad, sure, puan, self.kapak_deposu.getir(kapak_url))
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    @staticmethod
+    def bos_grafik_yazisi(eksen, yazi):
+        eksen.text(0.5, 0.5, yazi, ha="center", va="center",
+                   color=RENK_YAZI, transform=eksen.transAxes)
+        eksen.axis("off")
+
+    def durum_grafigini_ciz(self):
+        """Halka grafik: kaç oyun hangi durumda, ortada tamamlanma yüzdesi."""
+        self.durum_figuru.clear()   # eski çizimi sil
+        eksen = self.durum_figuru.add_subplot(111)
+
+        sayilar = self.db.durum_sayilari_getir()
+        # Sıra hep aynı olsun; hiç oyunu olmayan durum çizilmesin
+        durumlar = [durum for durum in Oyun.DURUMLAR if sayilar.get(durum)]
+        if durumlar:
+            adetler = [sayilar[durum] for durum in durumlar]
+            renkler = [DURUM_STILLERI[durum][1] for durum in durumlar]
+            # width: dilimin kalınlığı; 1'den küçük olunca pasta yerine halka olur
+            dilimler, _ = eksen.pie(adetler, colors=renkler, startangle=90, counterclock=False,
+                                    wedgeprops={"width": 0.35, "edgecolor": RENK_ARKA_PLAN,
+                                                "linewidth": 3})
+            yuzde = round(100 * sayilar.get("Tamamlandı", 0) / sum(adetler))
+            eksen.text(0, 0.08, f"%{yuzde}", ha="center", va="center",
+                       color=RENK_YAZI, fontsize=20, fontweight="bold")
+            eksen.text(0, -0.2, "tamamlandı", ha="center", va="center",
+                       color=RENK_SOLUK, fontsize=9)
+            # Renklerin anlamı ve sayılar halkanın altında
+            eksen.legend(dilimler, [f"{durum}: {sayilar[durum]}" for durum in durumlar],
+                         loc="upper center", bbox_to_anchor=(0.5, 0.02),
+                         frameon=False, labelcolor=RENK_YAZI, fontsize=10)
         else:
-            self.lblEnCokOynanan.setText("-")
+            self.bos_grafik_yazisi(eksen, "Henüz oyun eklenmedi.")
 
-        self.grafigi_ciz()
+        self.durum_tuvali.draw()   # değişiklikleri ekrana yansıt
 
-    def grafigi_ciz(self):
-        self.figur.clear()                  # eski çizimi sil
-        eksen = self.figur.add_subplot(111)  # tek bir grafik alanı
+    def karsilastirma_grafigini_ciz(self):
+        """Seçilen gruba (platform / tür) ve ölçüye (sayı / süre / puan) göre çubuk grafik."""
+        alan = GRAFIK_GRUPLARI[self.cmbGrafikGrup.currentText()]
+        olcu = GRAFIK_OLCULERI[self.cmbGrafikOlcu.currentText()]
+
+        self.figur.clear()
+        eksen = self.figur.add_subplot(111)
         eksen.set_facecolor(RENK_ARKA_PLAN)
 
-        veriler = self.db.platform_sayilari_getir()   # [("PC", 4), ("Mobil", 2), ...]
+        # Değeri olmayanlar (hiç oynanmamış ya da puanlanmamış) grafikte yer kaplamasın
+        veriler = [(grup["_id"], grup[olcu]) for grup in self.db.grup_istatistikleri_getir(alan)
+                   if grup[olcu]]
+        veriler.sort(key=lambda veri: (-veri[1], veri[0]))   # büyükten küçüğe, eşitse alfabetik
+        veriler = veriler[:GRAFIK_EN_FAZLA]
+
         if veriler:
-            platformlar = [platform for platform, sayi in veriler]
-            sayilar = [sayi for platform, sayi in veriler]
-            cubuklar = eksen.bar(platformlar, sayilar, color=RENK_VURGU, width=0.6)
-            # Her çubuğun üstüne sayısını yaz
-            eksen.bar_label(cubuklar, color=RENK_YAZI, padding=4, fontweight="bold")
+            adlar = [ad for ad, deger in veriler]
+            degerler = [deger for ad, deger in veriler]
+            renkler = [PLATFORM_RENKLERI.get(ad, RENK_VURGU) if alan == "platform" else RENK_VURGU
+                       for ad in adlar]
 
-            eksen.set_ylabel("Oyun sayısı", color=RENK_SOLUK)
-            # Oyun sayısı tam sayıdır; eksende 0.5, 1.5 gibi değerler çıkmasın
-            eksen.yaxis.set_major_locator(MaxNLocator(integer=True))
-            eksen.set_ylim(0, max(sayilar) + 1)   # üstteki sayı yazısına yer kalsın
+            # Yatay çubuk: uzun tür adları üst üste binmeden sığar
+            cubuklar = eksen.barh(adlar, degerler, color=renkler, height=0.6)
+            eksen.bar_label(cubuklar, labels=[sayi_yazisi(deger) for deger in degerler],
+                            color=RENK_YAZI, padding=5, fontweight="bold")
+            eksen.invert_yaxis()   # en büyük değer en üstte olsun
+            eksen.set_xlim(0, max(degerler) * 1.15)   # sağdaki sayı yazısına yer kalsın
 
-            # Koyu temaya uygun eksen renkleri; üst ve sağ çizgiler kalabalık yapmasın
-            eksen.tick_params(colors=RENK_SOLUK)
-            eksen.spines["top"].set_visible(False)
-            eksen.spines["right"].set_visible(False)
+            # Değerler çubukların ucunda yazdığı için alt eksene ve çerçeveye gerek yok
+            eksen.xaxis.set_visible(False)
+            eksen.tick_params(axis="y", colors=RENK_YAZI, length=0)
+            for kenar in ("top", "right", "bottom"):
+                eksen.spines[kenar].set_visible(False)
             eksen.spines["left"].set_color(RENK_CERCEVE)
-            eksen.spines["bottom"].set_color(RENK_CERCEVE)
-            eksen.grid(axis="y", color=RENK_CERCEVE, linestyle="--")
-            eksen.set_axisbelow(True)   # ızgara çizgileri çubukların arkasında kalsın
         else:
-            eksen.text(0.5, 0.5, "Henüz oyun eklenmedi.", ha="center", va="center", color=RENK_YAZI)
-            eksen.axis("off")
+            self.bos_grafik_yazisi(eksen, "Bu seçim için veri yok.")
 
-        self.canvas.draw()   # değişiklikleri ekrana yansıt
+        self.canvas.draw()
 
     # ---------------- Ekle / Güncelle / Sil ----------------
 
@@ -495,7 +670,7 @@ class AnaPencere(QMainWindow):
             QMessageBox.information(self, "Seçim yok", "Lütfen düzenlemek için tablodan bir oyun seçin.")
             return
 
-        oyun_id = int(self.tableWidget.item(satir, 0).text())
+        oyun_id = self.tableWidget.item(satir, 0).text()
         kayit = self.db.oyun_getir(oyun_id)
         mevcut_oyun = Oyun(*kayit)   # veritabanı satırından Oyun nesnesi
 
@@ -512,7 +687,7 @@ class AnaPencere(QMainWindow):
             return
 
         # ID 0. sütunda, oyun adı 1. sütunda
-        oyun_id = int(self.tableWidget.item(satir, 0).text())
+        oyun_id = self.tableWidget.item(satir, 0).text()
         oyun_adi = self.tableWidget.item(satir, 1).text()
 
         cevap = QMessageBox.question(
@@ -532,16 +707,34 @@ class AnaPencere(QMainWindow):
         event.accept()
 
 
+def yakalanmayan_hata(tip, hata, iz):
+    """Uygulama açıkken MongoDB kapanırsa pencere çökmesin, uyarı göstersin."""
+    if issubclass(tip, VeritabaniHatasi):
+        QMessageBox.critical(None, "Veritabanı hatası",
+                             "MongoDB'ye ulaşılamadı, işlem yapılamadı.\n"
+                             "MongoDB servisinin çalıştığından emin olup tekrar deneyin.")
+    else:
+        sys.__excepthook__(tip, hata, iz)
+
+
 if __name__ == "__main__":
     app = QApplication(sys.argv)
 
     # Fusion stili, stil dosyasının Windows'ta da her yerde aynı görünmesini sağlar
     app.setStyle("Fusion")
+    QDir.addSearchPath("ikon", os.path.join(KLASOR, "ikonlar"))   # stil.qss'teki ok resimleri
     stil_dosyasi = os.path.join(KLASOR, "stil.qss")
     if os.path.exists(stil_dosyasi):   # dosya yoksa uygulama yine açılsın, sadece temasız
         with open(stil_dosyasi, encoding="utf-8") as dosya:
             app.setStyleSheet(dosya.read())
 
-    pencere = AnaPencere()
+    sys.excepthook = yakalanmayan_hata
+    try:
+        pencere = AnaPencere()
+    except VeritabaniHatasi:
+        QMessageBox.critical(None, "MongoDB'ye bağlanılamadı",
+                             "MongoDB çalışmıyor olabilir.\n"
+                             "Windows'ta 'Hizmetler'i açıp 'MongoDB Server' hizmetini başlatın.")
+        sys.exit(1)
     pencere.show()
     sys.exit(app.exec_())

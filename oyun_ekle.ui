@@ -170,7 +170,7 @@
      <item>
       <widget class="QGroupBox" name="grpKisisel">
        <property name="title">
-        <string>Oyundaki Kişisel Bilgierinizi Giriniz:</string>
+        <string>Oyundaki Kişisel Bilgilerinizi Giriniz:</string>
        </property>
        <layout class="QVBoxLayout" name="dikeyKisisel">
         <property name="spacing">
